@@ -82,38 +82,40 @@ def _rotate_neox_2x2(
     return out.flatten(-2).view(x.shape)
 
 
-def _rotate_half_matrix(
+def _split_free_matrix(
     head_size: int, dtype: torch.dtype, rotary_dim: int | None = None
 ) -> torch.Tensor:
-    """``x @ R == cat(-x[half:], x[:half])``, neox ``rotate_half`` as a signed permutation.
-
-    With ``rotary_dim < head_size`` it rotates the first ``rotary_dim`` dims and maps the
-    rest to zero.
-    """
+    """``[[I], [R]]``, where ``x @ R`` is neox ``rotate_half`` over the first ``rotary_dim``
+    dims and zero past them."""
     half = (head_size if rotary_dim is None else rotary_dim) // 2
     idx = torch.arange(half)
     r = torch.zeros(head_size, head_size, dtype=dtype)
     r[idx + half, idx] = -1.0
     r[idx, idx + half] = 1.0
-    return r
+    return torch.cat([torch.eye(head_size, dtype=dtype), r])
 
 
 def _rotate_neox_split_free(
     x: torch.Tensor,
     cos_sin: torch.Tensor,
-    rotate_half: torch.Tensor,
+    split_free_matrix: torch.Tensor,
     head_size: int,
 ) -> torch.Tensor:
     """Neox RoPE as ``x * cos + rotate_half(x) * sin``, viewing only whole heads.
 
     ``x`` is [T, H*head_size] or [T, H, head_size]; ``cos_sin`` is [T, 2, head_size],
-    cos 1 and sin 0 past a partial rotary's ``rotary_dim``.
+    cos 1 and sin 0 past a partial rotary's ``rotary_dim``. Computed as
+    ``[x * cos | x * sin] @ [[I], [R]]``: sin repeats across the two halves, so
+    ``(x * sin) @ R == rotate_half(x) * sin``.
     """
     num_tokens = x.shape[0]
-    heads = x.view(num_tokens, -1, head_size)
-    cos, sin = cos_sin[:, 0].unsqueeze(1), cos_sin[:, 1].unsqueeze(1)
-    rotated = (heads.reshape(-1, head_size) @ rotate_half).view(heads.shape)
-    return (heads * cos + rotated * sin).view(x.shape)
+    scaled = x.view(num_tokens, -1, 1, head_size) * cos_sin.unsqueeze(1)
+    # Per-token bmm: a 2-D matmul over [T*H, 2*head_size] lowers to a slower kernel.
+    out = torch.bmm(
+        scaled.view(num_tokens, -1, 2 * head_size),
+        split_free_matrix.expand(num_tokens, -1, -1),
+    )
+    return out.view(x.shape)
 
 
 class _SpyreRotaryMixin:
@@ -147,8 +149,8 @@ class _SpyreRotaryMixin:
         self._rotation_cache: torch.Tensor | None = None
         self._device_rotation_cache: torch.Tensor | None = None
         # Set only for the split-free path: a partial rotary, or a sub-stick half head.
-        self._rotate_half = (
-            _rotate_half_matrix(self.head_size, self.cos_sin_cache.dtype, self.rotary_dim)
+        self._split_free_matrix = (
+            _split_free_matrix(self.head_size, self.cos_sin_cache.dtype, self.rotary_dim)
             if self._partial or self._padded_inner % _STICK != 0
             else None
         )
@@ -160,8 +162,8 @@ class _SpyreRotaryMixin:
         self._device_rotation_cache = place_row_gathered(
             self._get_device_rotation_cache(), fn, "RoPE rotation cache"
         )
-        if self._rotate_half is not None:
-            self._rotate_half = fn(self._rotate_half)
+        if self._split_free_matrix is not None:
+            self._split_free_matrix = fn(self._split_free_matrix)
         return self
 
     def _get_rotation_cache(self) -> torch.Tensor:
@@ -201,7 +203,7 @@ class _SpyreRotaryMixin:
         each half: a partial rotary appends cos 1 and sin 0 past ``rotary_dim``."""
         if self._device_rotation_cache is None:
             rot = self._get_rotation_cache()
-            if self._rotate_half is not None:
+            if self._split_free_matrix is not None:
                 cos, sin = rot[:, 0, 0], rot[:, 1, 0]
                 rest = self.head_size - self.rotary_dim
                 ones, zeros = torch.ones_like(cos[:, :1]), torch.zeros_like(sin[:, :1])
@@ -220,12 +222,12 @@ class _SpyreRotaryMixin:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Cache was primed in _apply before compile, so only the index_select is traced.
         cache = self._get_device_rotation_cache()
-        rotate_half = self._rotate_half
-        if rotate_half is not None:
+        split_free_matrix = self._split_free_matrix
+        if split_free_matrix is not None:
             cos_sin = cache.index_select(0, positions.flatten()).view(-1, 2, self.head_size)
-            out_query = _rotate_neox_split_free(query, cos_sin, rotate_half, self.head_size)
+            out_query = _rotate_neox_split_free(query, cos_sin, split_free_matrix, self.head_size)
             out_key = (
-                _rotate_neox_split_free(key, cos_sin, rotate_half, self.head_size)
+                _rotate_neox_split_free(key, cos_sin, split_free_matrix, self.head_size)
                 if key is not None
                 else None
             )
