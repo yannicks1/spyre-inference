@@ -45,18 +45,12 @@ GEMMA4_ROPE_PARAMS = {
     "partial_rotary_factor": 0.25,
     "rope_theta": 1_000_000.0,
 }
-# head_size values for the proportional path; the 2x2 inner dim head_size//2 is
-# stick-aligned for both (512->256, 256->128).
 GEMMA4_HEAD_SIZES = [512, 256]
 
-# 2x2 inner dim stick-aligned (64, 128): the CPU tests that call _rotate_neox_2x2 directly.
-ALIGNED_HEAD_SIZES = [128, 256]
-# 64 adds a sub-stick half (32), which forward_oot routes to the split-free path.
-HEAD_SIZES = [64, *ALIGNED_HEAD_SIZES]
+HEAD_SIZES = [64, 128, 256]
 
-# Neox partial rotary, (head_size, partial_rotary_factor), all on the split-free path:
-# 64 of 128 (GLM-4.x, MiniMax-M3), 64 of 256 (Qwen3-Next; Qwen3.5/Qwen4 attention), and 128 of
-# 256, whose half is stick-aligned but would still need a slice of each head for 2x2.
+# Neox partial rotary, (head_size, partial_rotary_factor): 64 of 128 (GLM-4.x,
+# MiniMax-M3), 64 of 256 (Qwen3-Next; Qwen3.5/Qwen4 attention), and 128 of 256.
 PARTIAL_ROTARY = [(128, 0.5), (256, 0.25), (256, 0.5)]
 
 
@@ -91,58 +85,22 @@ def test_llama3_rotary_oot_registration(default_vllm_config):
 
 
 @pytest.mark.rotary
-@pytest.mark.parametrize("head_size", ALIGNED_HEAD_SIZES)
-def test_rotation_math_matches_reference_cpu(default_vllm_config, head_size):
-    """CPU-only: host gather + _rotate_neox_2x2 match forward_native without a
-    Spyre device, so the core rotation formula is validated on dev laptops where the
-    forward_oot tests skip. Stick-aligned inner dims (128->64, 256->128) exercise the
-    pure-view rotation path."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
-    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-
-    from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_2x2
-
-    torch.manual_seed(11)
-    max_position, num_tokens, num_heads = 2048, 32, 4
-    rope = get_rope(head_size, max_position, is_neox_style=True, dtype=torch.float16)
-
-    positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
-    query = torch.randn(num_tokens, num_heads * head_size, dtype=torch.float16)
-    key = torch.randn(num_tokens, num_heads * head_size, dtype=torch.float16)
-
-    rot = rope._get_rotation_cache().index_select(0, positions).to(torch.float16)
-    assert rot.device.type == "cpu"
-    actual_query = _rotate_neox_2x2(query, rot, head_size)
-    actual_key = _rotate_neox_2x2(key, rot, head_size)
-
-    expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
-    torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(actual_key.float(), expected_key.float(), atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.rotary
+@pytest.mark.parametrize("head_size", HEAD_SIZES)
 @pytest.mark.parametrize("flatten", [True, False])
-def test_split_free_rotation_matches_reference_cpu(default_vllm_config, flatten):
-    """CPU-only: head_size=64 takes the split-free path; its cache layout, rotate_half
-    matrix and _rotate_neox_split_free match forward_native without a Spyre device."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
+def test_rotation_matches_reference_cpu(default_vllm_config, head_size, flatten):
+    """CPU-only: forward_oot on an unmoved rope matches forward_native."""
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
-    from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_split_free
-
-    head_size = 64
     torch.manual_seed(11)
     max_position, num_tokens = 2048, 32
-    rope = get_rope(head_size, max_position, is_neox_style=True, dtype=torch.float16)
-    assert rope._rotate_half is not None
+    rope = _fresh_rope(
+        head_size=head_size, max_position=max_position, is_neox_style=True, dtype=torch.float16
+    )
 
     positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
     query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
 
-    cos_sin = rope._get_device_rotation_cache().index_select(0, positions)
-    cos_sin = cos_sin.view(-1, 2, head_size).to(torch.float16)
-    actual_query = _rotate_neox_split_free(query, cos_sin, rope._rotate_half, head_size)
-    actual_key = _rotate_neox_split_free(key, cos_sin, rope._rotate_half, head_size)
+    actual_query, actual_key = rope.forward_oot(positions, query, key)
 
     expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
     torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
@@ -161,8 +119,8 @@ def test_rotary_forward_oot_on_spyre(
     num_kv_heads,
     flatten,
 ):
-    """forward_oot runs the 2x2 rotation on Spyre and matches forward_native across
-    head_size (stick-aligned 128/256), GQA, and 2D/3D layouts."""
+    """forward_oot rotates on Spyre and matches forward_native across head_size, GQA,
+    and 2D/3D layouts."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
@@ -188,12 +146,8 @@ def test_rotary_forward_oot_on_spyre(
     )
 
     assert actual_query.device.type == "spyre"
-    # The CPU cache is the source; a device-resident copy is gathered on Spyre.
-    assert rope._rotation_cache is not None and rope._rotation_cache.device.type == "cpu"
-    assert (
-        rope._device_rotation_cache is not None
-        and rope._device_rotation_cache.device.type == "spyre"
-    )
+    assert rope._rotation_cache is not None and rope._rotation_cache.device.type == "spyre"
+    assert rope._rotate_half.device.type == "spyre"
     torch.testing.assert_close(
         actual_query.cpu().float(), expected_query.float(), atol=1e-2, rtol=1e-2
     )
@@ -206,7 +160,7 @@ def test_rotary_forward_oot_on_spyre(
 @pytest.mark.unit_smoke(rows=["True-128"])
 def test_llama3_rotary_forward_oot_on_spyre(default_vllm_config, head_size, flatten):
     """Llama3 (scaled) rotation runs on Spyre and matches forward_native across head_size
-    and 2D/3D layouts, confirming the 2x2 cache inherits llama3 frequency scaling via the
+    and 2D/3D layouts, confirming the rotation cache inherits llama3 frequency scaling via the
     MRO."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.llama3_rope import Llama3RotaryEmbedding
@@ -300,7 +254,7 @@ def test_rotary_sel_cache_isolated_across_layers(default_vllm_config, head_size)
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
 def test_rope_device_cache_gather_returns_spyre_slice(default_vllm_config, head_size):
     """forward_oot's in-graph gather (index_select over the device-resident rotation
-    cache) returns the per-token row on Spyre, viewable as [T, 2, 2, rotary_dim//2]."""
+    cache) returns the per-token rows on Spyre."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
     max_position, num_tokens = 2048, 32
@@ -308,12 +262,9 @@ def test_rope_device_cache_gather_returns_spyre_slice(default_vllm_config, head_
     rope.to("spyre")
 
     positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long).to("spyre")
-    cache = rope._get_device_rotation_cache()
-    rot = cache.index_select(0, positions.flatten())
-    assert rot.device.type == "spyre"
-    assert tuple(rot.shape) == (num_tokens, 2 * head_size)
-    inner = rope.rotary_dim // 2
-    assert tuple(rot.view(-1, 2, 2, inner).shape) == (num_tokens, 2, 2, inner)
+    cos_sin = rope._get_rotation_cache().index_select(0, positions.flatten())
+    assert cos_sin.device.type == "spyre"
+    assert tuple(cos_sin.shape) == (num_tokens, 2 * head_size)
 
 
 @pytest.mark.rotary
@@ -328,8 +279,6 @@ def test_partial_rotation_matches_reference_cpu(
     with and without YaRN's rescaled frequencies."""
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
-    from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_split_free
-
     torch.manual_seed(11)
     max_position, num_tokens = 2048, 32
     rope = _fresh_rope(
@@ -340,15 +289,12 @@ def test_partial_rotation_matches_reference_cpu(
         dtype=torch.float16,
     )
     rotary_dim = rope.rotary_dim
-    assert rotary_dim == int(head_size * partial_rotary_factor) and rope._rotate_half is not None
+    assert rotary_dim == int(head_size * partial_rotary_factor)
 
     positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
     query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
 
-    cos_sin = rope._get_device_rotation_cache().index_select(0, positions)
-    cos_sin = cos_sin.view(-1, 2, head_size).to(torch.float16)
-    actual_query = _rotate_neox_split_free(query, cos_sin, rope._rotate_half, head_size)
-    actual_key = _rotate_neox_split_free(key, cos_sin, rope._rotate_half, head_size)
+    actual_query, actual_key = rope.forward_oot(positions, query, key)
 
     expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
     torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
@@ -364,8 +310,8 @@ def test_partial_rotation_matches_reference_cpu(
 def test_rotary_partial_forward_oot_on_spyre(
     default_vllm_config, head_size, partial_rotary_factor, flatten
 ):
-    """Neox partial rotary runs split-free on Spyre and matches forward_native; the dims
-    past rotary_dim pass through bit for bit."""
+    """Neox partial rotary runs on Spyre and matches forward_native; the dims past
+    rotary_dim pass through bit for bit."""
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
     torch.manual_seed(42)
@@ -378,7 +324,6 @@ def test_rotary_partial_forward_oot_on_spyre(
         dtype=torch.float16,
     )
     rope.to("spyre")
-    assert rope._rotate_half is not None, "a partial rotary takes the split-free path"
 
     positions = torch.randint(0, max_position, (num_tokens,), dtype=torch.long)
     query, key = _make_qk(num_tokens, 8, 2, head_size, flatten)
@@ -420,10 +365,10 @@ def test_partial_rotary_with_padded_head_raises(default_vllm_config):
     )
     # As fix_padded_rope injects it.
     padded.cos_sin_cache = original.cos_sin_cache.to(padded.cos_sin_cache.dtype)
-    padded._rotation_cache = padded._device_rotation_cache = None
+    padded._rotation_cache = None
 
     with pytest.raises(NotImplementedError, match="partial rotary with a padded head_dim"):
-        padded._get_device_rotation_cache()
+        padded._get_rotation_cache()
 
 
 @pytest.mark.rotary
@@ -482,24 +427,21 @@ def test_yarn_rotary_oot_registration(default_vllm_config):
     ],
     ids=["factor4_defaults", "factor2_defaults", "factor8_custom_params"],
 )
-@pytest.mark.parametrize("head_size", ALIGNED_HEAD_SIZES)
+@pytest.mark.parametrize("head_size", HEAD_SIZES)
 def test_yarn_rotation_math_matches_reference_cpu(default_vllm_config, yarn_params, head_size):
-    """CPU-only: host gather + _rotate_neox_2x2 match forward_native for YaRN,
-    validating that the scaled cos/sin cache produced by YaRN is correctly transformed
-    into the 2x2 rotation matrix format across different scaling factors and parameters."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
+    """CPU-only: forward_oot matches forward_native for YaRN, validating that the scaled
+    cos/sin cache produced by YaRN carries into the rotation cache across different
+    scaling factors and parameters."""
     from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
         YaRNScalingRotaryEmbedding,
     )
 
-    from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_2x2
-
     torch.manual_seed(77)
     max_position = int(yarn_params["original_max_position_embeddings"] * yarn_params["factor"])
     num_tokens, num_heads = 32, 4
-    rope = get_rope(
-        head_size,
-        max_position,
+    rope = _fresh_rope(
+        head_size=head_size,
+        max_position=max_position,
         is_neox_style=True,
         rope_parameters=yarn_params,
         dtype=torch.float16,
@@ -509,10 +451,7 @@ def test_yarn_rotation_math_matches_reference_cpu(default_vllm_config, yarn_para
     query = torch.randn(num_tokens, num_heads * head_size, dtype=torch.float16)
     key = torch.randn(num_tokens, num_heads * head_size, dtype=torch.float16)
 
-    rot = rope._get_rotation_cache().index_select(0, positions).to(torch.float16)
-    assert rot.device.type == "cpu"
-    actual_query = _rotate_neox_2x2(query, rot, head_size)
-    actual_key = _rotate_neox_2x2(key, rot, head_size)
+    actual_query, actual_key = rope.forward_oot(positions, query, key)
 
     expected_query, expected_key = YaRNScalingRotaryEmbedding.forward_native(
         rope, positions, query, key
@@ -526,7 +465,7 @@ def test_yarn_rotation_math_matches_reference_cpu(default_vllm_config, yarn_para
 @pytest.mark.parametrize("flatten", [True, False])
 def test_yarn_rotary_forward_oot_on_spyre(default_vllm_config, head_size, flatten):
     """YaRN rotation runs on Spyre and matches forward_native across head_size
-    and 2D/3D layouts, confirming the 2x2 cache inherits YaRN frequency scaling
+    and 2D/3D layouts, confirming the rotation cache inherits YaRN frequency scaling
     (interpolation + extrapolation blending + mscale) via the MRO."""
     from vllm.model_executor.layers.rotary_embedding import get_rope
     from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
@@ -587,19 +526,16 @@ def test_gemma4_rotary_oot_registration(default_vllm_config, head_size):
 @pytest.mark.rotary
 @pytest.mark.parametrize("head_size", GEMMA4_HEAD_SIZES)
 def test_gemma4_rotation_math_matches_reference_cpu(default_vllm_config, head_size):
-    """CPU-only: host gather + _rotate_neox_2x2 match forward_native for the
-    proportional (partial-rotary, identity-padded) config, so the 2x2 cache carries the
-    non-rotated identity frequencies. Runs where the forward_oot test skips."""
-    from vllm.model_executor.layers.rotary_embedding import get_rope
+    """CPU-only: forward_oot matches forward_native for the proportional
+    (partial-rotary, identity-padded) config, so the rotation cache carries the
+    non-rotated identity frequencies. Runs where the Spyre test skips."""
     from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-
-    from spyre_inference.custom_ops.rotary_embedding import _rotate_neox_2x2
 
     torch.manual_seed(31)
     max_position, num_tokens, num_heads = 2048, 32, 4
-    rope = get_rope(
-        head_size,
-        max_position,
+    rope = _fresh_rope(
+        head_size=head_size,
+        max_position=max_position,
         is_neox_style=True,
         rope_parameters=GEMMA4_ROPE_PARAMS,
         dtype=torch.float16,
@@ -609,10 +545,7 @@ def test_gemma4_rotation_math_matches_reference_cpu(default_vllm_config, head_si
     query = torch.randn(num_tokens, num_heads * head_size, dtype=torch.float16)
     key = torch.randn(num_tokens, num_heads * head_size, dtype=torch.float16)
 
-    rot = rope._get_rotation_cache().index_select(0, positions).to(torch.float16)
-    assert rot.device.type == "cpu"
-    actual_query = _rotate_neox_2x2(query, rot, head_size)
-    actual_key = _rotate_neox_2x2(key, rot, head_size)
+    actual_query, actual_key = rope.forward_oot(positions, query, key)
 
     expected_query, expected_key = RotaryEmbedding.forward_native(rope, positions, query, key)
     torch.testing.assert_close(actual_query.float(), expected_query.float(), atol=1e-2, rtol=1e-2)
@@ -693,8 +626,8 @@ def _fresh_rope(**kwargs):
 
 @pytest.mark.rotary
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
-def test_device_rotation_cache_is_2d_row_gathered(default_vllm_config, head_size):
-    """The device cache is flattened to 2D so it can be stickified rows-outermost."""
+def test_rotation_cache_is_2d_on_spyre(default_vllm_config, head_size):
+    """The cache is 2D so it can be stickified rows-outermost."""
     max_position = 2048
     rope = _fresh_rope(
         head_size=head_size,
@@ -704,9 +637,8 @@ def test_device_rotation_cache_is_2d_row_gathered(default_vllm_config, head_size
     )
     rope.to("spyre")
 
-    assert rope._rotation_cache.shape == (max_position, 2, 2, head_size // 2)
-    assert rope._device_rotation_cache.shape == (max_position, 2 * head_size)
-    assert rope._device_rotation_cache.device.type == "spyre"
+    assert rope._rotation_cache.shape == (max_position, 2 * head_size)
+    assert rope._rotation_cache.device.type == "spyre"
 
 
 @pytest.mark.rotary
@@ -757,14 +689,13 @@ GPT_OSS_ROPE_PARAMS = {
 @pytest.mark.parametrize(
     "head_size,partial_rotary_factor",
     [(64, 1.0), (128, 1.0), (128, 0.5)],
-    ids=["split_free", "2x2", "partial"],
+    ids=["64", "128", "partial"],
 )
 def test_fp32_requested_cache_follows_model_dtype(
     default_vllm_config, head_size, partial_rotary_factor
 ):
     """A rope built with dtype=torch.float32 keeps its cache and rotate_half matrix in the
-    model dtype, so the baked rotation cannot promote fp16 q/k to fp32 in the graph.
-    64 and a partial rotary take the split-free path, a full 128 the 2x2 path."""
+    model dtype, so the baked rotation cannot promote fp16 q/k to fp32 in the graph."""
     rope = _fresh_rope(
         head_size=head_size,
         max_position=4096,
@@ -774,10 +705,8 @@ def test_fp32_requested_cache_follows_model_dtype(
     )
 
     assert rope.cos_sin_cache.dtype == torch.float16
-    assert (rope._rotate_half is not None) == (head_size == 64 or partial_rotary_factor < 1)
-    if rope._rotate_half is not None:
-        assert rope._rotate_half.dtype == torch.float16
-    assert rope._get_device_rotation_cache().dtype == torch.float16
+    assert rope._rotate_half.dtype == torch.float16
+    assert rope._get_rotation_cache().dtype == torch.float16
 
 
 @pytest.mark.rotary
@@ -785,7 +714,7 @@ def test_fp32_requested_cache_follows_model_dtype(
 @pytest.mark.parametrize("flatten", [True, False])
 def test_fp32_requested_rope_forward_oot_on_spyre(default_vllm_config, head_size, flatten):
     """gpt-oss's rope (YaRN, cache requested in fp32) rotates fp16 q/k on Spyre, returns
-    fp16, and matches forward_native on the split-free (64) and 2x2 (128) paths."""
+    fp16, and matches forward_native at head_size 64 and 128."""
     from vllm.model_executor.layers.rotary_embedding.yarn_scaling_rope import (
         YaRNScalingRotaryEmbedding,
     )

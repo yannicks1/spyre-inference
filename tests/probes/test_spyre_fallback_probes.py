@@ -186,11 +186,11 @@ def test_spyre_index_select_for_rope(spyre_device):
 
 
 def test_spyre_single_row_index_select(spyre_device):
-    """A one-row index_select over the 4D RoPE rotation cache (single-token decode).
+    """A one-row index_select over the RoPE rotation cache (single-token decode).
 
     Fixed by torch-spyre#3418; this now guards the on-device RoPE rotation-cache
     gather run inside the compile graph."""
-    cache = torch.randn(2048, 2, 2, 64, dtype=torch.float16, device=spyre_device)
+    cache = torch.randn(2048, 2 * 128, dtype=torch.float16, device=spyre_device)
     idx = torch.zeros(1, dtype=torch.int64, device=spyre_device)
     out = cache.index_select(0, idx)
     expected = cache.cpu().index_select(0, idx.cpu())

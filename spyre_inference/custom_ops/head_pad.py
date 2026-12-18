@@ -83,8 +83,8 @@ def reduced_rotary_dim_reason(cfg) -> str | None:
 def _pad_qk_interleaved(w: torch.Tensor, n_heads: int, orig: int, padded: int) -> torch.Tensor:
     """Interleaved padding on the output dim (dim 0), RoPE half-split compatible.
 
-    Per head: ``[first_half | zeros | second_half | zeros]`` so that the padded
-    dims pair with zeros under the ``[2, D/2]`` RoPE reshape.
+    Per head: ``[first_half | zeros | second_half | zeros]`` so that neox RoPE, which
+    pairs dim ``k`` with ``k + D/2``, pairs the padded dims with each other.
     """
     orig_half, padded_half = orig // 2, padded // 2
     w = w.view(n_heads, orig, *w.shape[1:])
@@ -452,9 +452,9 @@ def fix_padded_rope(model, hf_config, model_config=None) -> None:
     a reference rope at the original head_dim (reusing vLLM's rope-scaling dispatch
     for correct Llama3/YaRN frequencies) and swap its narrower cos_sin_cache in.
     ``SpyreRotaryEmbedding._get_rotation_cache`` then derives the real rotations
-    from it and zero-pads the trailing dims (harmless for a full rotary — the matching
-    x pair dims are zero from weight padding; a partial rotary raises there, and the
-    platform refuses to pad its head_dim). A tower's RoPE keeps its own frequencies.
+    from it and zero-pads each half (harmless for a full rotary — the matching x dims
+    are zero from weight padding; a partial rotary raises there, and the platform
+    refuses to pad its head_dim). A tower's RoPE keeps its own frequencies.
     """
     if not head_padding_active(hf_config):
         return
@@ -479,7 +479,6 @@ def fix_padded_rope(model, hf_config, model_config=None) -> None:
         )
         rope.cos_sin_cache = ref.cos_sin_cache.to(rope.cos_sin_cache.dtype)
         rope._rotation_cache = None
-        rope._device_rotation_cache = None
         # Narrowed frequencies make this instance model-specific; unshare it so
         # get_rope cannot hand it to a later model whose real head_dim is the padded width.
         for cache_key, cached in list(_ROPE_DICT.items()):

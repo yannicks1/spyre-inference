@@ -549,7 +549,6 @@ class _FakeSpyreRope(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self._rotation_cache = "stale"
-        self._device_rotation_cache = None
         self.is_neox_style = True
         self.dtype = torch.float32
         self.cos_sin_cache = torch.zeros(4, _PADDED)

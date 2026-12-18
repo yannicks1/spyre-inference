@@ -58,8 +58,7 @@ _PADDED_REFERENCE_TOKEN_IDS = [32, 111, 99, 104, 32]
 @pytest.mark.uses_subprocess
 def test_padded_head_dim_and_intermediate_size_generate() -> None:
     """Loading the model fires both pads; greedy decode matches the unpadded
-    reference token ids. head_dim 64 takes the split-free RoPE path, so the block
-    graph traces it in."""
+    reference token ids."""
     llm = LLM(
         model="qwrt/Swedish0.1M",
         dtype="float16",
