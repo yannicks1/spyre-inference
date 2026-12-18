@@ -82,34 +82,24 @@ def test_audio_only_checkpoint_is_rejected():
         vision_config=None,
         audio_config=SimpleNamespace(model_type="gemma4_audio"),
     )
-    with pytest.raises(NotImplementedError, match="audio is not supported"):
+    with pytest.raises(NotImplementedError, match="only beside a vision tower"):
         force_text_backbone(_engine_args(), hf_config)
 
 
-def test_vision_plus_audio_checkpoint_is_allowed_for_its_vision_path():
-    """Both towers present: the vision path still works, so it loads, with audio refused."""
+@pytest.mark.parametrize("limit", [None, 1])
+def test_vision_plus_audio_checkpoint_keeps_audio(limit):
+    """Both towers present: both serve, and only video is refused."""
     hf_config = SimpleNamespace(
         model_type="gemma4",
         vision_config=SimpleNamespace(model_type="gemma4_vision"),
         audio_config=SimpleNamespace(model_type="gemma4_audio"),
     )
-    engine_args = _engine_args(limit_mm_per_prompt={"image": 2})
+    limits = {"image": 2} if limit is None else {"image": 2, "audio": limit}
+    engine_args = _engine_args(limit_mm_per_prompt=dict(limits))
     force_text_backbone(engine_args, hf_config)
 
     assert engine_args.hf_overrides is None
-    assert engine_args.limit_mm_per_prompt == {"image": 2, "video": 0, "audio": 0}
-
-
-# A dict without "count" takes vLLM's default of 999, so it enables the modality too.
-@pytest.mark.parametrize("limit", [1, {"count": 2}, {}])
-def test_an_explicit_audio_limit_fails_at_startup(limit):
-    hf_config = SimpleNamespace(
-        model_type="gemma4",
-        vision_config=SimpleNamespace(model_type="gemma4_vision"),
-        audio_config=SimpleNamespace(model_type="gemma4_audio"),
-    )
-    with pytest.raises(NotImplementedError, match="audio input is not supported"):
-        force_text_backbone(_engine_args(limit_mm_per_prompt={"audio": limit}), hf_config)
+    assert engine_args.limit_mm_per_prompt == limits | {"video": 0}
 
 
 def test_vision_checkpoint_refuses_video_per_request():
@@ -172,7 +162,7 @@ def test_force_text_backbone_ignores_unrelated_model_type():
     ("hf_config", "expected"),
     [
         (SimpleNamespace(model_type="gemma4", vision_config=object(), audio_config=None), True),
-        # Audio is out of scope, so an audio-only config is not "multimodal" here.
+        # The audio tower runs only beside a vision tower, so audio alone is not "multimodal".
         (SimpleNamespace(model_type="gemma4", vision_config=None, audio_config=object()), False),
         # Text-only gemma-4 is already validated in fp16 here; don't move it.
         (SimpleNamespace(model_type="gemma4", vision_config=None, audio_config=None), False),

@@ -14,7 +14,8 @@
 
 """Gemma 4's vision model: the encoder compiled per token budget (math from hf-adapters#495).
 
-The text decoder and the startup hooks are in ``gemma4.py``.
+The text decoder and the startup hooks are in ``gemma4.py``, the audio tower in
+``gemma4_audio.py``.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from spyre_inference.models._vision_encoder import (
     segment_mask,
     unbind_items,
 )
+from spyre_inference.models.gemma4_audio import SpyreGemma4AudioEncoder, audio_items
 from spyre_inference.multimodal.utils import (
     STICK,
     align_up,
@@ -425,7 +427,15 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
         # promotes to an fp32 convert Spyre cannot lay out; loading converts the checkpoint.
         model_config = vllm_config.model_config
         model_config.hf_config.vision_config.dtype = model_config.dtype
+        if model_config.hf_config.audio_config is not None:
+            model_config.hf_config.audio_config.dtype = model_config.dtype
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._audio_max_tokens = 0
+        if isinstance(self.audio_tower, modeling_gemma4.Gemma4AudioModel):
+            from vllm.transformers_utils.processor import cached_processor_from_config
+
+            processor = cached_processor_from_config(model_config)
+            self._audio_max_tokens = min(processor.audio_seq_length, model_config.max_model_len)
         # Upstream allocates the PLE cache (E2B/E4B) on the host as a plain attribute, which
         # does not follow the model to Spyre; a buffer does.
         ple = getattr(self, "per_layer_embeddings", None)
@@ -467,7 +477,15 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
                 setattr(layer, name, norm)
 
     def process_weights_after_loading(self) -> None:
-        """Rebuild the vision weights in place, in the graphs' layouts, on the host."""
+        """Rebuild the vision and audio weights in place, in the graphs' layouts, on the host."""
+        if isinstance(self.audio_tower, modeling_gemma4.Gemma4AudioModel):
+            assert self.embed_audio is not None, "an audio tower always has its embedder"
+            dtype = cast(torch.dtype, self.model_dtype)
+            self.audio_tower = SpyreGemma4AudioEncoder(
+                self.audio_tower, self.embed_audio, self._audio_max_tokens, dtype
+            )
+            # Folded into the encoder's tail.
+            self.embed_audio = None
         tower = self.vision_tower
         if not isinstance(tower, modeling_gemma4.Gemma4VisionModel):
             return
@@ -517,6 +535,23 @@ class SpyreGemma4ForConditionalGeneration(SpyreVisionEncoderMixin, Gemma4ForCond
                 "Gemma 4 video input is not supported on Spyre; send the frames as images."
             )
         return super().embed_multimodal(**kwargs)
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        # Upstream's raises for audio, which only its eager embed_multimodal serves.
+        if "input_features_padded" in mm_kwargs:
+            return "audio"
+        return super().get_input_modality(mm_kwargs)
+
+    def _process_audio_input(self, audio_input: Any) -> list[torch.Tensor]:
+        encoder = self.audio_tower
+        assert isinstance(encoder, SpyreGemma4AudioEncoder), "audio weights are not prepared"
+        return [encoder.encode(mel) for mel in audio_items(audio_input)]
+
+    def compile_vision_graphs(self) -> None:
+        super().compile_vision_graphs()
+        if isinstance(self.audio_tower, SpyreGemma4AudioEncoder):
+            self.audio_tower.compile_graphs()
+            self.audio_tower.warm()
 
     @property
     def vision_pack_tokens(self) -> int:

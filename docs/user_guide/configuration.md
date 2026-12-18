@@ -94,6 +94,19 @@ Spyre ignores `encoder_cudagraph_max_token_budget`: the default budgets run up t
 image with no cap, because a batch past the largest budget would compile mid-request. To bound
 the budgets, list them in `encoder_cudagraph_token_budgets`.
 
+## Gemma-4: audio
+
+`google/gemma-4-E2B` and `google/gemma-4-E4B` (and their `-it` repositories) carry an audio
+tower beside the vision tower. It compiles at warmup for one length, the longest clip the
+processor produces (750 tokens, 30 s of audio) or `max_model_len` if that is smaller, and
+shorter clips pad up to it. Video stays disabled.
+
+To skip building and warming up the audio tower, cap audio at 0:
+
+```bash
+vllm serve google/gemma-4-E2B-it --limit-mm-per-prompt '{"audio": 0}'
+```
+
 ## Ministral-3: image budgets
 
 The vision tower compiles two budgets by default, `[2048, 3040]` at 1540 px, and each image

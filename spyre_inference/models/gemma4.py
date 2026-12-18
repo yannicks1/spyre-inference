@@ -113,7 +113,7 @@ _GEMMA4_TEXT_MODEL_TYPES = {"gemma4", "gemma4_text"}
 
 
 def is_multimodal_gemma4(hf_config: Any) -> bool:
-    """True for a gemma-4 config carrying a vision tower. Audio is out of scope."""
+    """True for a gemma-4 config carrying a vision tower (an audio tower comes with one)."""
     if getattr(hf_config, "model_type", None) not in _GEMMA4_TEXT_MODEL_TYPES:
         return False
     return getattr(hf_config, "vision_config", None) is not None
@@ -126,8 +126,8 @@ def force_text_backbone(engine_args: EngineArgs, hf_config: PretrainedConfig | N
     documents, so a user override of any shape replaces it wholesale (the head-dim repair
     they also need runs from the platform hook, not from here). A vision checkpoint keeps
     its real ``architectures`` -- forcing ``Gemma4ForCausalLM`` there would strip the tower
-    -- with video and audio capped at 0 per prompt, while an audio-only one is rejected
-    rather than silently reduced to text.
+    -- with video capped at 0 per prompt, while an audio-only one is rejected rather than
+    silently reduced to text.
     """
     if engine_args.hf_overrides:
         return
@@ -135,17 +135,16 @@ def force_text_backbone(engine_args: EngineArgs, hf_config: PretrainedConfig | N
     # medgemma / translategemma carry a gemma4 config under an unrelated name.
     if getattr(hf_config, "model_type", None) not in _GEMMA4_TEXT_MODEL_TYPES:
         return
-    has_audio = getattr(hf_config, "audio_config", None) is not None
     # A multimodal Gemma4Config reports the same model_type as a text checkpoint.
     if is_multimodal_gemma4(hf_config):
-        disable_modalities(engine_args, ("video", "audio") if has_audio else ("video",), "gemma-4")
+        disable_modalities(engine_args, ("video",), "gemma-4")
         return
-    if has_audio:
+    if getattr(hf_config, "audio_config", None) is not None:
         # Falling through would force the text-only backbone and silently drop the
         # tower, leaving a model that looks fine but ignores its audio inputs.
         raise NotImplementedError(
-            "gemma-4 audio is not supported on Spyre, and this checkpoint has an audio "
-            "tower but no vision tower. Use a text-only or vision checkpoint."
+            "gemma-4 audio runs on Spyre only beside a vision tower, and this checkpoint "
+            "has an audio tower but no vision tower. Use a text-only or vision checkpoint."
         )
     engine_args.hf_overrides = dict(GEMMA4_TEXT_BACKBONE_OVERRIDE)
     logger.info("gemma-4: loading text-only backbone Gemma4ForCausalLM.")
