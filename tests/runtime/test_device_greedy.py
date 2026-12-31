@@ -34,6 +34,22 @@ PADDED = 192
 MAX_REQS = 8
 
 
+class _Processor(SpyreLogitsProcessor):
+    """A processor built without the vLLM config context, for ``model_supported``."""
+
+    def __init__(self, supported: bool) -> None:
+        self.supported = supported
+
+    def greedy_supported(self) -> bool:
+        return self.supported
+
+
+def _model(name: str = "LlamaForCausalLM", supported: bool = True, **attrs) -> object:
+    attrs.setdefault("lm_head", object())
+    attrs.setdefault("logits_processor", _Processor(supported))
+    return type(name, (), attrs)()
+
+
 def _runner(
     *,
     temperature: tuple[float, ...] = (0.0, 0.0, 0.0),
@@ -41,6 +57,8 @@ def _runner(
     tp: int = 1,
     speculator: object | None = None,
     batch_sharder: object | None = None,
+    pooling_runner: object | None = None,
+    model: object | None = None,
     needs_processing: tuple[int, ...] = (),
     logprobs_dims: tuple[int, int] | None = None,
     has_needs_attr: bool = True,
@@ -65,6 +83,8 @@ def _runner(
         vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp)),
         speculator=speculator,
         batch_sharder=batch_sharder,
+        pooling_runner=pooling_runner,
+        model=_model() if model is None else model,
         sampler=sampler,
     )
 
@@ -110,15 +130,30 @@ def test_tensor_parallel_single_row_stays_on_the_host(tp: int) -> None:
     assert dg.eligible(_runner(), _batch((0,)), None)
 
 
+def test_a_plain_runner_can_arm() -> None:
+    assert dg.can_arm(_runner())
+
+
 @pytest.mark.parametrize(
     "runner_kwargs",
     [
         {"speculator": object()},
         {"batch_sharder": object()},
+        {"pooling_runner": object()},
+        {"model": _model("SomeOtherForCausalLM")},
     ],
 )
-def test_runner_features_that_read_the_logits_stay_on_the_host(runner_kwargs: dict) -> None:
-    assert not dg.eligible(_runner(**runner_kwargs), _batch(), None)
+def test_a_runner_that_cannot_arm_stays_on_the_host(runner_kwargs: dict) -> None:
+    """Even when armed: ``eligible`` checks ``can_arm`` first, as warmup does."""
+    runner = _runner(**runner_kwargs)
+    assert not dg.can_arm(runner)
+    assert not dg.eligible(runner, _batch(), None)
+
+
+def test_device_greedy_off_cannot_arm(monkeypatch) -> None:
+    monkeypatch.setattr(dg.envs, "SPYRE_DEVICE_GREEDY", False, raising=False)
+    assert not dg.can_arm(_runner())
+    assert not dg.eligible(_runner(), _batch(), None)
 
 
 def test_structured_output_stays_on_the_host() -> None:
@@ -282,22 +317,6 @@ def test_greedy_supported_only_when_forward_keeps_every_order(
 ) -> None:
     processor = SimpleNamespace(scale=scale, soft_cap=soft_cap, logits_as_input=logits_as_input)
     assert SpyreLogitsProcessor.greedy_supported(processor) is supported
-
-
-class _Processor(SpyreLogitsProcessor):
-    """A processor built without the vLLM config context, for ``model_supported``."""
-
-    def __init__(self, supported: bool) -> None:
-        self.supported = supported
-
-    def greedy_supported(self) -> bool:
-        return self.supported
-
-
-def _model(name: str = "LlamaForCausalLM", supported: bool = True, **attrs) -> object:
-    attrs.setdefault("lm_head", object())
-    attrs.setdefault("logits_processor", _Processor(supported))
-    return type(name, (), attrs)()
 
 
 def test_model_supported_for_listed_architectures() -> None:

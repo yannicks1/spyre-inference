@@ -351,12 +351,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
     runner.device_greedy_ready = False
-    greedy = (
-        envs.SPYRE_DEVICE_GREEDY
-        and runner.pooling_runner is None
-        and runner.speculator is None
-        and device_greedy.model_supported(unwrap_model(runner.model))
-    )
+    greedy = device_greedy.can_arm(runner)
     calls = plan(runner)
     logger.info("MRV2 warmup: %d dummy runs %s", len(calls), [c.num_tokens for c in calls])
     t0 = time.time()

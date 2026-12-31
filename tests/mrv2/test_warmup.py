@@ -47,6 +47,7 @@ def _runner(*, pooling=False, eager=False, buckets=(1, 2, 4, 64, 512), max_reqs=
         max_num_tokens=max_tokens,
         num_speculative_steps=0,
         speculator=None,
+        batch_sharder=None,
     )
 
 
@@ -321,16 +322,22 @@ def test_run_warms_every_logits_row_bucket_including_the_prompt_logprobs_chunk(
 
 
 @pytest.mark.parametrize(
-    ("env", "supported", "speculator", "armed"),
+    ("env", "supported", "speculator", "batch_sharder", "armed"),
     [
-        (True, True, None, True),
-        (False, True, None, False),
-        (True, False, None, False),
-        (True, True, object(), False),
+        (True, True, None, None, True),
+        (False, True, None, None, False),
+        (True, False, None, None, False),
+        (True, True, object(), None, False),
+        (True, True, None, object(), False),
     ],
 )
 def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
-    monkeypatch, env: bool, supported: bool, speculator: object | None, armed: bool
+    monkeypatch,
+    env: bool,
+    supported: bool,
+    speculator: object | None,
+    batch_sharder: object | None,
+    armed: bool,
 ) -> None:
     monkeypatch.setattr(warmup.envs, "SPYRE_DEVICE_GREEDY", env, raising=False)
     monkeypatch.setattr(warmup, "allocate_staging_buffers", lambda *args: None)
@@ -351,6 +358,7 @@ def test_run_arms_device_greedy_for_a_supported_model_and_warms_its_widths(
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.pooling_runner = None
     runner.speculator = speculator
+    runner.batch_sharder = batch_sharder
     runner.supports_mm_inputs = False
     runner.get_model = lambda: None
     runner.spyre_kv_caches = {}
