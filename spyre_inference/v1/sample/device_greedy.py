@@ -24,8 +24,9 @@ row's value and id cross cards, gathered on the host, where ``combine_shards`` p
 winner as ``torch.argmax`` over the full vocab would. A single-row step keeps the host
 path there (``TP_MIN_ROWS``).
 
-Which models take this path is fixed at load by ``model_supported``; which steps take it,
-by ``eligible``: every request greedy, and nothing else reading or editing the logits.
+Whether a runner takes this path at all is fixed before warmup by ``can_arm``; which
+steps take it, by ``eligible``: every request greedy, and nothing else reading or editing
+the logits.
 """
 
 from collections.abc import Callable
@@ -34,6 +35,8 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 from vllm.logger import init_logger
+
+from spyre_inference import envs
 
 if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
@@ -85,18 +88,32 @@ def model_supported(model: Any) -> bool:
     )
 
 
+def can_arm(runner: "SpyreModelRunnerV2") -> bool:
+    """Whether ``runner`` can take the device path on any step: the conditions that hold
+    for its whole life. Warmup compiles the device argmax only when this is True, and
+    ``eligible`` checks it first, so the two cannot disagree."""
+    from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
+
+    return (
+        envs.SPYRE_DEVICE_GREEDY
+        and runner.pooling_runner is None
+        # Both read the full logits.
+        and runner.speculator is None
+        and runner.batch_sharder is None
+        and model_supported(unwrap_model(runner.model))
+    )
+
+
 def eligible(runner: "SpyreModelRunnerV2", input_batch: Any, grammar_output: Any) -> bool:
     """True when every request in the step can take ``argmax`` on the card.
 
     Fails closed: a sampler without the attributes read here keeps the host path.
     """
-    if not runner.device_greedy_ready or input_batch.num_reqs == 0:
+    if not runner.device_greedy_ready or not can_arm(runner) or input_batch.num_reqs == 0:
         return False
     parallel = runner.vllm_config.parallel_config
     if (
-        runner.speculator is not None
-        or runner.batch_sharder is not None
-        or grammar_output is not None
+        grammar_output is not None
         or input_batch.has_structured_output_reqs
         # Same count on every rank, so the ranks agree on the path.
         or (parallel.tensor_parallel_size > 1 and input_batch.num_reqs < TP_MIN_ROWS)
